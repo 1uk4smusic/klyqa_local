@@ -131,17 +131,19 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
         await self._send({"type": "routine", "action": "start", "id": ROUTINE_ID})
         await self.coordinator.async_request_refresh()
 
-    async def _send(self, message: dict[str, Any]) -> None:
+    async def _send(self, message: dict[str, Any]) -> dict[str, Any]:
         try:
-            await self.coordinator.async_send(message)
+            return await self.coordinator.async_send(message)
         except KlyqaError as err:
             raise HomeAssistantError(f"Klyqa: {err}") from err
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        if not self.is_on:
-            await self._send({"type": "request", "status": "on"})
+        values: dict[str, Any] = {} if self.is_on else {"status": "on"}
         effect = kwargs.get(ATTR_EFFECT)
         if effect in EFFECTS:
+            if values:
+                await self._send({"type": "request", **values})
+                values = {}
             await self._start_effect(effect)
         elif (
             effect == EFFECT_OFF
@@ -152,31 +154,24 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
             kwargs |= self._last_static or {ATTR_RGB_COLOR: self.rgb_color or (255, 255, 255)}
         if ATTR_RGB_COLOR in kwargs:
             red, green, blue = kwargs[ATTR_RGB_COLOR]
-            await self._send(
-                {
-                    "type": "request",
-                    "color": {"red": red, "green": green, "blue": blue},
-                    "transitionTime": TRANSITION_MS,
-                }
-            )
+            values["color"] = {"red": red, "green": green, "blue": blue}
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
-            kelvin = min(MAX_KELVIN, max(MIN_KELVIN, kwargs[ATTR_COLOR_TEMP_KELVIN]))
-            await self._send(
-                {
-                    "type": "request",
-                    "temperature": kelvin,
-                    "transitionTime": TRANSITION_MS,
-                }
+            values["temperature"] = min(
+                MAX_KELVIN, max(MIN_KELVIN, kwargs[ATTR_COLOR_TEMP_KELVIN])
             )
         if ATTR_BRIGHTNESS in kwargs:
-            pct = max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
-            await self._send(
-                {
-                    "type": "request",
-                    "brightness": {"percentage": pct},
-                    "transitionTime": TRANSITION_MS,
-                }
-            )
+            values["brightness"] = {
+                "percentage": max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
+            }
+        if not values:
+            return
+        # Everything in one message, without a fade when switching on: otherwise the
+        # lamp first shows the brightness and colour it had before it went off.
+        fade = {"transitionTime": 0 if "status" in values else TRANSITION_MS}
+        answer = await self._send({"type": "request", **values, **fade})
+        for key, value in values.items():
+            if answer.get(key) != value:  # not taken over: send it on its own
+                await self._send({"type": "request", key: value, **fade})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._send({"type": "request", "status": "off"})
