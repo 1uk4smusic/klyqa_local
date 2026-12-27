@@ -41,6 +41,9 @@ class KlyqaHub:
         self._server: asyncio.Server | None = None
         self._udp: asyncio.DatagramTransport | None = None
         self._waiters: dict[str, asyncio.Future] = {}
+        # last address each device connected from; a unicast SYN gets through
+        # more reliably over Wi-Fi than a broadcast
+        self._hosts: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     async def async_start(self) -> None:
@@ -75,6 +78,8 @@ class KlyqaHub:
         if waiter is None or waiter.done():
             writer.close()
             return
+        if peer := writer.get_extra_info("peername"):
+            self._hosts[unit_id] = peer[0]
         waiter.set_result((reader, writer, ident))
 
     async def async_request(
@@ -82,6 +87,7 @@ class KlyqaHub:
     ) -> dict[str, Any]:
         """Send one JSON message to the device and return its JSON answer."""
         unit_id = unit_id.upper()
+        host = host or self._hosts.get(unit_id)
         loop = asyncio.get_running_loop()
         async with self._lock:
             waiter: asyncio.Future = loop.create_future()
