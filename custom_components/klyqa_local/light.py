@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from math import ceil
 from typing import Any
 
 from homeassistant.components.light import (
@@ -9,6 +12,7 @@ from homeassistant.components.light import (
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     EFFECT_OFF,
     ColorMode,
     LightEntity,
@@ -26,11 +30,25 @@ from .const import CONF_PRODUCT_ID, DOMAIN
 from .effects import EFFECTS
 from .protocol import KlyqaError
 
+_LOGGER = logging.getLogger(__name__)
+
 TRANSITION_MS = 500
+# The longest fade the lamp accepts is not documented, so longer transitions are
+# sent as a chain of short fades.
+FADE_STEP_SECONDS = 5
 MIN_KELVIN = 2000
 MAX_KELVIN = 6500
 ROUTINE_ID = 0
 EFFECT_BY_SCENE_ID = {str(scene_id): name for name, (scene_id, _) in EFFECTS.items()}
+
+
+def _between(start: Any, end: Any, part: float) -> Any:
+    """Value (number or dict of numbers) at the given part of the way."""
+    if start is None:
+        return end
+    if isinstance(end, dict):
+        return {key: _between(start.get(key), value, part) for key, value in end.items()}
+    return round(start + (end - start) * part)
 
 
 async def async_setup_entry(
@@ -48,7 +66,7 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
     _attr_name = None
     _attr_min_color_temp_kelvin = MIN_KELVIN
     _attr_max_color_temp_kelvin = MAX_KELVIN
-    _attr_supported_features = LightEntityFeature.EFFECT
+    _attr_supported_features = LightEntityFeature.EFFECT | LightEntityFeature.TRANSITION
     _attr_effect_list = [EFFECT_OFF, *EFFECTS]
 
     def __init__(self, coordinator: KlyqaCoordinator, entry: KlyqaConfigEntry) -> None:
@@ -67,10 +85,18 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
             {ColorMode.COLOR_TEMP, ColorMode.RGB} if self._has_white else {ColorMode.RGB}
         )
         self._last_static: dict[str, Any] = {}
+        self._fade: asyncio.Task[None] | None = None
+        self._fade_target: dict[str, Any] = {}
         self._remember_static_color()
 
+    @property
+    def _data(self) -> dict[str, Any]:
+        # during a fade show the target, not the steps, so that automations comparing
+        # the state with what they asked for do not see a manual change
+        return {**(self.coordinator.data or {}), **self._fade_target}
+
     def _remember_static_color(self) -> None:
-        mode = (self.coordinator.data or {}).get("mode")
+        mode = self._data.get("mode")
         if mode == "rgb" and self.rgb_color:
             self._last_static = {ATTR_RGB_COLOR: self.rgb_color}
         elif self.color_mode == ColorMode.COLOR_TEMP and self.color_temp_kelvin:
@@ -82,28 +108,28 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
 
     @property
     def is_on(self) -> bool | None:
-        status = (self.coordinator.data or {}).get("status")
+        status = self._data.get("status")
         return None if status is None else status == "on"
 
     @property
     def brightness(self) -> int | None:
-        pct = (self.coordinator.data or {}).get("brightness", {}).get("percentage")
+        pct = self._data.get("brightness", {}).get("percentage")
         return None if pct is None else round(pct * 255 / 100)
 
     @property
     def color_mode(self) -> ColorMode:
-        if self._has_white and (self.coordinator.data or {}).get("mode") == "cct":
+        if self._has_white and self._data.get("mode") == "cct":
             return ColorMode.COLOR_TEMP
         return ColorMode.RGB
 
     @property
     def color_temp_kelvin(self) -> int | None:
-        kelvin = (self.coordinator.data or {}).get("temperature")
+        kelvin = self._data.get("temperature")
         return int(kelvin) if kelvin else None
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
-        col = (self.coordinator.data or {}).get("color")
+        col = self._data.get("color")
         if not col:
             return None
         return (int(col["red"]), int(col["green"]), int(col["blue"]))
@@ -137,10 +163,80 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
         except KlyqaError as err:
             raise HomeAssistantError(f"Klyqa: {err}") from err
 
+    async def async_will_remove_from_hass(self) -> None:
+        self._stop_fade()
+        await super().async_will_remove_from_hass()
+
+    def _stop_fade(self) -> None:
+        self._fade_target = {}
+        if self._fade:
+            self._fade.cancel()
+            self._fade = None
+
+    async def _start_fade(self, target: dict[str, Any], seconds: float) -> None:
+        """Fade to the target; returns after the first step, a new command ends the fade."""
+        data = dict(self.coordinator.data or {})
+        if "status" in target:
+            # start dark instead of at the brightness the lamp had before it went off
+            target.setdefault("brightness", data.get("brightness") or {"percentage": 100})
+            data = {**data, **target, "brightness": {"percentage": 1}}
+            await self._send({"type": "request", **{key: data[key] for key in target}, "transitionTime": 0})
+            target.pop("status")
+        elif "color" in target and data.get("mode") != "rgb":
+            data.pop("color", None)
+        elif "temperature" in target and data.get("mode") != "cct":
+            data.pop("temperature", None)
+        steps = max(1, ceil(seconds / FADE_STEP_SECONDS))
+        step_seconds = seconds / steps
+        messages = [
+            {key: _between(data.get(key), value, step / steps) for key, value in target.items()}
+            for step in range(1, steps + 1)
+        ]
+        fade = {"type": "request", "transitionTime": round(step_seconds * 1000)}
+        if steps > 1:
+            self._fade_target = target
+        try:
+            await self._send({**fade, **messages[0]})
+        except HomeAssistantError:
+            self._fade_target = {}
+            raise
+        if steps > 1 and self._fade_target is target:  # no newer command meanwhile
+            self._fade = self.hass.async_create_background_task(
+                self._continue_fade(fade, messages, step_seconds), f"{self.entity_id} fade"
+            )
+
+    async def _continue_fade(
+        self, fade: dict[str, Any], messages: list[dict[str, Any]], step_seconds: float
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        sent = messages[0]
+        try:
+            for step, values in enumerate(messages[1:], 1):
+                await asyncio.sleep(start + step * step_seconds - loop.time())
+                if not self.is_on:  # switched off elsewhere, e.g. in the Klyqa app
+                    return
+                if values == sent:
+                    continue
+                try:
+                    await self.coordinator.async_send({**fade, **values})
+                except KlyqaError as err:
+                    _LOGGER.debug("Fade step of %s failed: %s", self.entity_id, err)
+                else:
+                    sent = values
+            if sent != messages[-1]:
+                await self._send({**fade, **messages[-1]})
+        finally:
+            if self._fade is asyncio.current_task():  # not replaced by a new command
+                self._fade = None
+                self._fade_target = {}
+                self.async_write_ha_state()
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         values: dict[str, Any] = {} if self.is_on else {"status": "on"}
         effect = kwargs.get(ATTR_EFFECT)
         if effect in EFFECTS:
+            self._stop_fade()
             if values:
                 await self._send({"type": "request", **values})
                 values = {}
@@ -165,6 +261,11 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
             }
         if not values:
             return
+        self._stop_fade()
+        seconds = kwargs.get(ATTR_TRANSITION) or 0
+        if seconds and effect not in EFFECTS:
+            await self._start_fade(values, seconds)
+            return
         # Everything in one message, without a fade when switching on: otherwise the
         # lamp first shows the brightness and colour it had before it went off.
         fade = {"transitionTime": 0 if "status" in values else TRANSITION_MS}
@@ -174,4 +275,5 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
                 await self._send({"type": "request", key: value, **fade})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        self._stop_fade()
         await self._send({"type": "request", "status": "off"})

@@ -14,6 +14,7 @@ reimplementation.
 
 - On / off, brightness, RGB colour
 - Colour temperature (2000–6500 K) on lights with white LEDs (`cw-ww` in the product ID)
+- Transitions when switching on or changing colour/brightness (switching off is immediate)
 - 23 effects (the Klyqa app scenes, white-only scenes removed)
 - Local polling every 30 s – no cloud needed after setup
 - Config flow: log in **once** with your Klyqa account to read the device list and the
