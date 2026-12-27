@@ -13,6 +13,7 @@ reimplementation.
 ## Features
 
 - On / off, brightness, RGB colour
+- Colour temperature (2000–6500 K) on lights with white LEDs (`cw-ww` in the product ID)
 - 23 effects (the Klyqa app scenes, white-only scenes removed)
 - Local polling every 30 s – no cloud needed after setup
 - Config flow: log in **once** with your Klyqa account to read the device list and the
@@ -52,6 +53,7 @@ add it again.
    (key from the Klyqa cloud, IV = own IV + peer IV), JSON padded with spaces
 4. Messages: `{"type":"request"}` (status), `{"type":"request","status":"on"}`,
    `{"type":"request","color":{"red":..,"green":..,"blue":..}}`,
+   `{"type":"request","temperature":4000}`,
    `{"type":"request","brightness":{"percentage":..}}`,
    effects via `{"type":"routine","action":"put"|"start",...}`
 

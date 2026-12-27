@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
     ATTR_EFFECT,
     ATTR_RGB_COLOR,
     EFFECT_OFF,
@@ -26,6 +27,8 @@ from .effects import EFFECTS
 from .protocol import KlyqaError
 
 TRANSITION_MS = 500
+MIN_KELVIN = 2000
+MAX_KELVIN = 6500
 ROUTINE_ID = 0
 EFFECT_BY_SCENE_ID = {str(scene_id): name for name, (scene_id, _) in EFFECTS.items()}
 
@@ -39,12 +42,12 @@ async def async_setup_entry(
 
 
 class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
-    """A Klyqa RGB light (bulb, strip or LED sign)."""
+    """A Klyqa light (bulb, strip or LED sign), RGB with optional white LEDs."""
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_color_mode = ColorMode.RGB
-    _attr_supported_color_modes = {ColorMode.RGB}
+    _attr_min_color_temp_kelvin = MIN_KELVIN
+    _attr_max_color_temp_kelvin = MAX_KELVIN
     _attr_supported_features = LightEntityFeature.EFFECT
     _attr_effect_list = [EFFECT_OFF, *EFFECTS]
 
@@ -58,12 +61,20 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
             model=entry.data.get(CONF_PRODUCT_ID),
             sw_version=(coordinator.data or {}).get("fwversion"),
         )
-        self._last_static_rgb: tuple[int, int, int] | None = None
+        # e.g. "@klyqa.lighting.rgb-cw-ww.e27"; the LED signs are RGB only
+        self._has_white = "cw-ww" in (entry.data.get(CONF_PRODUCT_ID) or "")
+        self._attr_supported_color_modes = (
+            {ColorMode.COLOR_TEMP, ColorMode.RGB} if self._has_white else {ColorMode.RGB}
+        )
+        self._last_static: dict[str, Any] = {}
         self._remember_static_color()
 
     def _remember_static_color(self) -> None:
-        if (self.coordinator.data or {}).get("mode") == "rgb" and self.rgb_color:
-            self._last_static_rgb = self.rgb_color
+        mode = (self.coordinator.data or {}).get("mode")
+        if mode == "rgb" and self.rgb_color:
+            self._last_static = {ATTR_RGB_COLOR: self.rgb_color}
+        elif self.color_mode == ColorMode.COLOR_TEMP and self.color_temp_kelvin:
+            self._last_static = {ATTR_COLOR_TEMP_KELVIN: self.color_temp_kelvin}
 
     def _handle_coordinator_update(self) -> None:
         self._remember_static_color()
@@ -78,6 +89,17 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
     def brightness(self) -> int | None:
         pct = (self.coordinator.data or {}).get("brightness", {}).get("percentage")
         return None if pct is None else round(pct * 255 / 100)
+
+    @property
+    def color_mode(self) -> ColorMode:
+        if self._has_white and (self.coordinator.data or {}).get("mode") == "cct":
+            return ColorMode.COLOR_TEMP
+        return ColorMode.RGB
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        kelvin = (self.coordinator.data or {}).get("temperature")
+        return int(kelvin) if kelvin else None
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
@@ -121,15 +143,28 @@ class KlyqaLight(CoordinatorEntity[KlyqaCoordinator], LightEntity):
         effect = kwargs.get(ATTR_EFFECT)
         if effect in EFFECTS:
             await self._start_effect(effect)
-        elif effect == EFFECT_OFF and ATTR_RGB_COLOR not in kwargs:
+        elif (
+            effect == EFFECT_OFF
+            and ATTR_RGB_COLOR not in kwargs
+            and ATTR_COLOR_TEMP_KELVIN not in kwargs
+        ):
             # a static colour ends the running routine
-            kwargs[ATTR_RGB_COLOR] = self._last_static_rgb or self.rgb_color or (255, 255, 255)
+            kwargs |= self._last_static or {ATTR_RGB_COLOR: self.rgb_color or (255, 255, 255)}
         if ATTR_RGB_COLOR in kwargs:
             red, green, blue = kwargs[ATTR_RGB_COLOR]
             await self._send(
                 {
                     "type": "request",
                     "color": {"red": red, "green": green, "blue": blue},
+                    "transitionTime": TRANSITION_MS,
+                }
+            )
+        if ATTR_COLOR_TEMP_KELVIN in kwargs:
+            kelvin = min(MAX_KELVIN, max(MIN_KELVIN, kwargs[ATTR_COLOR_TEMP_KELVIN]))
+            await self._send(
+                {
+                    "type": "request",
+                    "temperature": kelvin,
                     "transitionTime": TRANSITION_MS,
                 }
             )
